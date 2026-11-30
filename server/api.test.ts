@@ -117,6 +117,35 @@ describe('autentikasi', () => {
     expect(JSON.stringify(me.body)).not.toContain('$2a$')
   })
 
+  it('mengenkripsi profil darurat lama yang tersimpan sebagai plaintext', async () => {
+    const member = await makeAdmin()
+    const { db, migrateLegacyEmergencyProfiles } = await import('./db.js')
+    const { decryptSensitiveJson } = await import('./crypto.js')
+    const previousKey = process.env.WJW_DATA_ENCRYPTION_KEY
+    process.env.WJW_DATA_ENCRYPTION_KEY = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+    const profile = { allergies: ['penicillin'], bloodType: 'O+' }
+    db.prepare('UPDATE members SET emergency=? WHERE id=?').run(
+      JSON.stringify(profile),
+      member.id,
+    )
+
+    try {
+      migrateLegacyEmergencyProfiles()
+      const stored = db.prepare('SELECT emergency FROM members WHERE id=?')
+        .get(member.id) as { emergency: string }
+      expect(stored.emergency.startsWith('enc:v1:')).toBe(true)
+      expect(decryptSensitiveJson(stored.emergency)).toEqual(profile)
+      // Migrasi idempoten: boot berikutnya tidak mengubah ciphertext.
+      migrateLegacyEmergencyProfiles()
+      const again = db.prepare('SELECT emergency FROM members WHERE id=?')
+        .get(member.id) as { emergency: string }
+      expect(again.emergency).toBe(stored.emergency)
+    } finally {
+      if (previousKey === undefined) delete process.env.WJW_DATA_ENCRYPTION_KEY
+      else process.env.WJW_DATA_ENCRYPTION_KEY = previousKey
+    }
+  })
+
   it('menyimpan sandi sebagai hash bcrypt, bukan teks biasa', async () => {
     seq += 1
     await call('POST', '/api/auth/register', {
@@ -357,6 +386,99 @@ describe('ronda satpam', () => {
     await call('POST', '/api/patrol/log', { lat: -6.98, lng: 107.51 }, g.token)
     const s = await call('GET', '/api/state', undefined, a.token)
     expect(s.body.patrolLogs).toHaveLength(1)
+  })
+})
+
+describe('otorisasi role admin', () => {
+  it('hanya pendiri tenant yang dapat memberikan atau mengundang admin', async () => {
+    const founder = await makeAdmin()
+    const invitation = await call(
+      'POST',
+      '/api/invites',
+      { role: 'admin', days: 7 },
+      founder.token,
+    )
+    expect(invitation.status).toBe(201)
+
+    seq += 1
+    const registration = await call('POST', '/api/auth/register', {
+      name: 'Admin Kedua',
+      phone: `0817000${seq}`,
+      email: `admin-kedua-${seq}@x.id`,
+      password: 'secret123',
+      house: 'A2',
+      mode: 'join',
+      communityId: founder.communityId,
+      inviteCode: invitation.body.invite.code,
+    })
+    expect(registration.status).toBe(201)
+    await call(
+      'POST',
+      `/api/members/${registration.body.member.id}/decide`,
+      { decision: 'accept', role: 'admin' },
+      founder.token,
+    )
+    const secondAdminToken = registration.body.token as string
+
+    const warga = await join(founder.communityId, 'warga', founder.token)
+    expect(
+      (await call(
+        'POST',
+        `/api/members/${warga.id}/role`,
+        { role: 'admin' },
+        secondAdminToken,
+      )).status,
+    ).toBe(403)
+
+    expect(
+      (await call(
+        'POST',
+        '/api/invites',
+        { role: 'admin' },
+        secondAdminToken,
+      )).status,
+    ).toBe(403)
+  })
+
+  it('admin non-pendiri tidak dapat menyetujui pendaftar sebagai admin', async () => {
+    const founder = await makeAdmin()
+    const invitation = await call('POST', '/api/invites', { role: 'admin' }, founder.token)
+    seq += 1
+    const second = await call('POST', '/api/auth/register', {
+      name: 'Admin Kedua',
+      phone: `0817001${seq}`,
+      email: `admin-decide-${seq}@x.id`,
+      password: 'secret123',
+      house: 'A2',
+      mode: 'join',
+      communityId: founder.communityId,
+      inviteCode: invitation.body.invite.code,
+    })
+    await call(
+      'POST',
+      `/api/members/${second.body.member.id}/decide`,
+      { decision: 'accept', role: 'admin' },
+      founder.token,
+    )
+    const secondAdminToken = second.body.token as string
+
+    seq += 1
+    const pending = await call('POST', '/api/auth/register', {
+      name: 'Calon Admin',
+      phone: `0817002${seq}`,
+      email: `pending-admin-${seq}@x.id`,
+      password: 'secret123',
+      house: 'A3',
+      mode: 'join',
+      communityId: founder.communityId,
+    })
+    const denied = await call(
+      'POST',
+      `/api/members/${pending.body.member.id}/decide`,
+      { decision: 'accept', role: 'admin' },
+      secondAdminToken,
+    )
+    expect(denied.status).toBe(403)
   })
 })
 

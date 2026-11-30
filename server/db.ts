@@ -146,6 +146,63 @@ db.exec(
    ON reports(author_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
 )
 
+/*
+ * Profil medis lama pernah disimpan sebagai JSON plaintext. Migrasikan
+ * secara bertahap saat kunci enkripsi tersedia; jangan diam-diam melewati
+ * record yang rusak karena itu dapat menyembunyikan alergi/kondisi penting.
+ */
+export function migrateLegacyEmergencyProfiles(): void {
+  if (!process.env.WJW_DATA_ENCRYPTION_KEY) return
+
+  const selectBatch = db.prepare(
+    "SELECT rowid AS migration_rowid,id,emergency FROM members " +
+      "WHERE emergency IS NOT NULL AND emergency<>'' " +
+      "AND emergency NOT LIKE 'enc:v1:%' AND rowid>? ORDER BY rowid LIMIT ?",
+  )
+  const update = db.prepare('UPDATE members SET emergency=? WHERE id=?')
+  const migrateBatch = db.transaction(
+    (rows: { id: string; emergency: string; migration_rowid: number }[]) => {
+      for (const row of rows) {
+        let value: unknown
+        try {
+          value = JSON.parse(row.emergency)
+        } catch {
+          // ID record boleh dicatat; jangan pernah memasukkan data medis ke log.
+          throw new Error(
+            `Profil darurat lama tidak valid untuk member ${row.id}; hentikan startup dan pulihkan dari backup.`,
+          )
+        }
+        update.run(encryptSensitiveJson(value), row.id)
+      }
+    },
+  )
+
+  let lastRowId = 0
+  while (true) {
+    const batch = selectBatch.all(lastRowId, 8) as {
+      id: string
+      emergency: string
+      migration_rowid: number
+    }[]
+    if (!batch.length) break
+    migrateBatch(batch)
+    lastRowId = batch[batch.length - 1].migration_rowid
+  }
+
+  const remaining = db
+    .prepare(
+      "SELECT count(*) AS n FROM members WHERE emergency IS NOT NULL " +
+        "AND emergency<>'' AND emergency NOT LIKE 'enc:v1:%'",
+    )
+    .get() as { n: number }
+  if (remaining.n > 0)
+    throw new Error(
+      `Migrasi profil darurat belum lengkap: ${remaining.n} record plaintext tersisa.`,
+    )
+}
+
+migrateLegacyEmergencyProfiles()
+
 // Buku tamu versi lama menyimpan nomor identitas sebagai teks. Nilai itu tidak
 // lagi dikirim ke browser dan, saat kunci tersedia (wajib di produksi),
 // dienkripsi sekali pada boot tanpa mengubah data operasional lainnya.
