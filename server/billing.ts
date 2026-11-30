@@ -160,11 +160,15 @@ export function openInvoiceOf(communityId: string): InvoiceRow | null {
  * pada tagihan sejak dibuat.
  */
 export function claimPayment(invoiceId: string, actorId: string): boolean {
+  const at = now()
   const inv = getInvoice(invoiceId)
-  if (!inv || inv.status !== 'pending') return false
-  db.prepare(
-    "UPDATE invoices SET status='awaiting_verification', claimed_at=? WHERE id=?",
-  ).run(now(), invoiceId)
+  if (!inv || inv.status !== 'pending' || (inv.expires_at !== null && inv.expires_at <= at))
+    return false
+  const result = db.prepare(
+    "UPDATE invoices SET status='awaiting_verification', claimed_at=? " +
+      "WHERE id=? AND status='pending' AND (expires_at IS NULL OR expires_at>?)",
+  ).run(at, invoiceId, at)
+  if (result.changes !== 1) return false
   audit(inv.community_id, actorId, 'billing.claim', inv.reference)
   return true
 }
@@ -178,28 +182,41 @@ export function verifyPayment(
   invoiceId: string,
   actorId: string,
 ): { ok: boolean; paidUntil?: number } {
-  const inv = getInvoice(invoiceId)
-  if (!inv || inv.status === 'paid') return { ok: false }
+  const at = now()
+  const settle = db.transaction((): { ok: boolean; paidUntil?: number } => {
+    const inv = getInvoice(invoiceId)
+    // Pembayaran hanya boleh disahkan setelah klaim, dan tidak setelah kedaluwarsa.
+    if (
+      !inv ||
+      inv.status !== 'awaiting_verification' ||
+      (inv.expires_at !== null && inv.expires_at <= at)
+    )
+      return { ok: false }
 
-  const c = db
-    .prepare('SELECT paid_until FROM communities WHERE id=?')
-    .get(inv.community_id) as { paid_until: number | null } | undefined
-  if (!c) return { ok: false }
+    const community = db
+      .prepare('SELECT paid_until FROM communities WHERE id=?')
+      .get(inv.community_id) as { paid_until: number | null } | undefined
+    if (!community) return { ok: false }
 
-  const base = Math.max(now(), c.paid_until ?? 0)
-  const days = inv.plan === 'monthly' ? 30 : 365
-  const paidUntil = base + days * DAY
+    const changed = db.prepare(
+      "UPDATE invoices SET status='paid', paid_at=?, verified_by=? " +
+        "WHERE id=? AND status='awaiting_verification' " +
+        "AND (expires_at IS NULL OR expires_at>?)",
+    ).run(at, actorId, invoiceId, at)
+    if (changed.changes !== 1) return { ok: false }
 
-  db.prepare(
-    "UPDATE communities SET paid_until=?, plan='active', plan_name=?, subscription_status='active' WHERE id=?",
-  ).run(paidUntil, inv.plan, inv.community_id)
+    const base = Math.max(at, community.paid_until ?? 0)
+    const days = inv.plan === 'monthly' ? 30 : 365
+    const paidUntil = base + days * DAY
 
-  db.prepare(
-    "UPDATE invoices SET status='paid', paid_at=?, verified_by=? WHERE id=?",
-  ).run(now(), actorId, invoiceId)
+    db.prepare(
+      "UPDATE communities SET paid_until=?, plan='active', plan_name=?, subscription_status='active' WHERE id=?",
+    ).run(paidUntil, inv.plan, inv.community_id)
 
-  audit(inv.community_id, actorId, 'billing.verified', `${inv.plan} ${inv.amount}`)
-  return { ok: true, paidUntil }
+    audit(inv.community_id, actorId, 'billing.verified', `${inv.plan} ${inv.amount}`)
+    return { ok: true, paidUntil }
+  })
+  return settle()
 }
 
 /** Superadmin menolak klaim pembayaran. */
