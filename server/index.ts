@@ -1516,6 +1516,9 @@ app.post('/api/members/:id/decide', auth, active, async (c) => {
   const roles = ['warga', 'satpam', 'admin']
   if (b.decision === 'accept') {
     const role = roles.includes(b.role ?? '') ? b.role! : 'warga'
+    // Hanya pendiri tenant atau superadmin yang boleh memberikan role admin.
+    if (role === 'admin' && !canAssignManagementResponsibilities(me, target.community_id ?? undefined))
+      return bad(c, 'founderOnly', 403)
     db.prepare(
       "UPDATE members SET status='active', role=?, decided_at=?, decided_by=?, rejected_reason=NULL WHERE id=?",
     ).run(role, now(), me.id, target.id)
@@ -1549,6 +1552,12 @@ app.post('/api/members/:id/role', auth, active, async (c) => {
   if (!t || !sameCommunity(me, t.community_id)) return bad(c, 'forbidden', 403)
   const b = (await c.req.json()) as { role?: string }
   if (!['warga', 'satpam', 'admin'].includes(b.role ?? '')) return bad(c, 'bad_role')
+  // Perubahan menuju/keluar dari role admin adalah keputusan pemilik tenant.
+  if (
+    (b.role === 'admin' || t.role === 'admin') &&
+    !canAssignManagementResponsibilities(me, t.community_id ?? undefined)
+  )
+    return bad(c, 'founderOnly', 403)
   db.prepare('UPDATE members SET role=? WHERE id=?').run(b.role, t.id)
   // Tanggung jawab tidak boleh bertahan pada akun yang baru diturunkan
   // menjadi warga/satpam. Fallback pendiri langsung mengambil alih sampai
@@ -1594,6 +1603,8 @@ app.post('/api/invites', auth, active, async (c) => {
     maxUses?: number | null
   }
   const role = ['warga', 'satpam', 'admin'].includes(b.role ?? '') ? b.role! : 'warga'
+  if (role === 'admin' && !canAssignManagementResponsibilities(me, me.community_id ?? undefined))
+    return bad(c, 'founderOnly', 403)
 
   let code = ''
   do {
