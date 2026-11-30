@@ -315,6 +315,59 @@ describe('verifikasi oleh superadmin', () => {
     expect(r.status).toBe(403)
   })
 
+  it('menolak verifikasi invoice yang belum diklaim', async () => {
+    const admin = await makeAdmin()
+    const invoice = await call(
+      'POST',
+      '/api/billing/checkout',
+      { plan: 'monthly' },
+      admin.token,
+    )
+    const st = await superToken()
+    const response = await call(
+      'POST',
+      `/api/billing/${invoice.body.invoice.id}/verify`,
+      { approve: true },
+      st,
+    )
+    expect(response.status).toBe(400)
+    const community = db.prepare('SELECT plan FROM communities WHERE id=?')
+      .get(admin.communityId) as { plan: string }
+    expect(community.plan).toBe('trial')
+  })
+
+  it('menolak klaim dan verifikasi invoice yang sudah kedaluwarsa', async () => {
+    const admin = await makeAdmin()
+    const invoice = await call(
+      'POST',
+      '/api/billing/checkout',
+      { plan: 'monthly' },
+      admin.token,
+    )
+    db.prepare('UPDATE invoices SET expires_at=? WHERE id=?')
+      .run(Date.now() - 1, invoice.body.invoice.id)
+
+    const claim = await call(
+      'POST',
+      `/api/billing/${invoice.body.invoice.id}/claim`,
+      {},
+      admin.token,
+    )
+    expect(claim.status).toBe(400)
+
+    const st = await superToken()
+    const verify = await call(
+      'POST',
+      `/api/billing/${invoice.body.invoice.id}/verify`,
+      { approve: true },
+      st,
+    )
+    expect(verify.status).toBe(400)
+    const community = db.prepare('SELECT plan FROM communities WHERE id=?')
+      .get(admin.communityId) as { plan: string }
+    expect(community.plan).toBe('trial')
+  })
+
   it('tidak bisa memverifikasi dua kali', async () => {
     const { invoiceId } = await claimed()
     const st = await superToken()
