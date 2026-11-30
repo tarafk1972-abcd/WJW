@@ -117,6 +117,35 @@ describe('autentikasi', () => {
     expect(JSON.stringify(me.body)).not.toContain('$2a$')
   })
 
+  it('mengenkripsi profil darurat lama yang tersimpan sebagai plaintext', async () => {
+    const member = await makeAdmin()
+    const { db, migrateLegacyEmergencyProfiles } = await import('./db.js')
+    const { decryptSensitiveJson } = await import('./crypto.js')
+    const previousKey = process.env.WJW_DATA_ENCRYPTION_KEY
+    process.env.WJW_DATA_ENCRYPTION_KEY = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+    const profile = { allergies: ['penicillin'], bloodType: 'O+' }
+    db.prepare('UPDATE members SET emergency=? WHERE id=?').run(
+      JSON.stringify(profile),
+      member.id,
+    )
+
+    try {
+      migrateLegacyEmergencyProfiles()
+      const stored = db.prepare('SELECT emergency FROM members WHERE id=?')
+        .get(member.id) as { emergency: string }
+      expect(stored.emergency.startsWith('enc:v1:')).toBe(true)
+      expect(decryptSensitiveJson(stored.emergency)).toEqual(profile)
+      // Migrasi idempoten: boot berikutnya tidak mengubah ciphertext.
+      migrateLegacyEmergencyProfiles()
+      const again = db.prepare('SELECT emergency FROM members WHERE id=?')
+        .get(member.id) as { emergency: string }
+      expect(again.emergency).toBe(stored.emergency)
+    } finally {
+      if (previousKey === undefined) delete process.env.WJW_DATA_ENCRYPTION_KEY
+      else process.env.WJW_DATA_ENCRYPTION_KEY = previousKey
+    }
+  })
+
   it('menyimpan sandi sebagai hash bcrypt, bukan teks biasa', async () => {
     seq += 1
     await call('POST', '/api/auth/register', {
