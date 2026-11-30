@@ -360,6 +360,99 @@ describe('ronda satpam', () => {
   })
 })
 
+describe('otorisasi role admin', () => {
+  it('hanya pendiri tenant yang dapat memberikan atau mengundang admin', async () => {
+    const founder = await makeAdmin()
+    const invitation = await call(
+      'POST',
+      '/api/invites',
+      { role: 'admin', days: 7 },
+      founder.token,
+    )
+    expect(invitation.status).toBe(201)
+
+    seq += 1
+    const registration = await call('POST', '/api/auth/register', {
+      name: 'Admin Kedua',
+      phone: `0817000${seq}`,
+      email: `admin-kedua-${seq}@x.id`,
+      password: 'secret123',
+      house: 'A2',
+      mode: 'join',
+      communityId: founder.communityId,
+      inviteCode: invitation.body.invite.code,
+    })
+    expect(registration.status).toBe(201)
+    await call(
+      'POST',
+      `/api/members/${registration.body.member.id}/decide`,
+      { decision: 'accept', role: 'admin' },
+      founder.token,
+    )
+    const secondAdminToken = registration.body.token as string
+
+    const warga = await join(founder.communityId, 'warga', founder.token)
+    expect(
+      (await call(
+        'POST',
+        `/api/members/${warga.id}/role`,
+        { role: 'admin' },
+        secondAdminToken,
+      )).status,
+    ).toBe(403)
+
+    expect(
+      (await call(
+        'POST',
+        '/api/invites',
+        { role: 'admin' },
+        secondAdminToken,
+      )).status,
+    ).toBe(403)
+  })
+
+  it('admin non-pendiri tidak dapat menyetujui pendaftar sebagai admin', async () => {
+    const founder = await makeAdmin()
+    const invitation = await call('POST', '/api/invites', { role: 'admin' }, founder.token)
+    seq += 1
+    const second = await call('POST', '/api/auth/register', {
+      name: 'Admin Kedua',
+      phone: `0817001${seq}`,
+      email: `admin-decide-${seq}@x.id`,
+      password: 'secret123',
+      house: 'A2',
+      mode: 'join',
+      communityId: founder.communityId,
+      inviteCode: invitation.body.invite.code,
+    })
+    await call(
+      'POST',
+      `/api/members/${second.body.member.id}/decide`,
+      { decision: 'accept', role: 'admin' },
+      founder.token,
+    )
+    const secondAdminToken = second.body.token as string
+
+    seq += 1
+    const pending = await call('POST', '/api/auth/register', {
+      name: 'Calon Admin',
+      phone: `0817002${seq}`,
+      email: `pending-admin-${seq}@x.id`,
+      password: 'secret123',
+      house: 'A3',
+      mode: 'join',
+      communityId: founder.communityId,
+    })
+    const denied = await call(
+      'POST',
+      `/api/members/${pending.body.member.id}/decide`,
+      { decision: 'accept', role: 'admin' },
+      secondAdminToken,
+    )
+    expect(denied.status).toBe(403)
+  })
+})
+
 describe('undangan', () => {
   it('kode undangan TETAP butuh persetujuan admin', async () => {
     const a = await makeAdmin()
