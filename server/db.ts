@@ -151,7 +151,7 @@ db.exec(
  * secara bertahap saat kunci enkripsi tersedia; jangan diam-diam melewati
  * record yang rusak karena itu dapat menyembunyikan alergi/kondisi penting.
  */
-function migrateLegacyEmergencyProfiles(): void {
+export function migrateLegacyEmergencyProfiles(): void {
   if (!process.env.WJW_DATA_ENCRYPTION_KEY) return
 
   const selectBatch = db.prepare(
